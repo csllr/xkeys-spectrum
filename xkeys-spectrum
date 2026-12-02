@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Spectrum analyzer on the key backlights of a P.I. Engineering X-keys XK-60 / XK-80.
+
+Captures whatever is playing on the default audio output (PulseAudio/PipeWire
+monitor source via `parec`), splits it into frequency bands and shows them as
+bars on the key backlights: blue at the bottom, purple (blue + red) in the
+middle, red at the top.
+
+Backlight protocol (output report, 35 data bytes):
+  182, bank, value    all keys of a bank: bank 0 = blue, 1 = red; value 0 = off, 255 = on
+  181, index, state   one key: index = (column - 1) * 8 + (row - 1), red = index + 80;
+                      state 0 = off, 1 = on, 2 = blink
+Columns are counted from the left, rows from the top (1-based).
+"""
+import argparse
+import glob
+import os
+import signal
+import subprocess
+import sys
+
+import numpy as np
+
+VID = 0x05F3  # P.I. Engineering
+RATE = 48000
+BLOCK = 1024  # new samples per frame (~21 ms)
+FFT = 4096    # 11.7 Hz per bin, keeps the bass bands apart
+
+# Positions (1-based button numbers) that do not exist on the XK-60 because of
+# its double-size keys. The XK-80 has all 80.
+XK60_MISSING = {3, 11, 19, 20, 21, 22, 23, 24, 27, 35, 43, 51, 59, 60, 61, 62, 63, 64, 67, 75}
+MODELS = {
+    # columns 3 and 8 of the XK-60 only have keys in the top two rows
+    "xk60": ([1, 2, 4, 5, 6, 7, 9, 10], XK60_MISSING),
+    "xk80": (list(range(1, 11)), set()),
+}
+
+
+def open_device():
+    """Return (send, close). Prefers hidraw of interface 0, falls back to pyusb."""
+    for h in glob.glob("/sys/class/hidraw/hidraw*"):
+        dev = os.path.realpath(os.path.join(h, "device"))
+        try:
+            with open(os.path.join(dev, "uevent")) as f:
+                uevent = f.read()
+        except OSError:
+            continue
+        if f":{VID:08X}:" in uevent and os.path.dirname(dev).endswith(":1.0"):
+            fd = os.open("/dev/" + os.path.basename(h), os.O_WRONLY)
+            return (lambda *d: os.write(fd, bytes([0, *d]) + bytes(35 - len(d)))), (lambda: os.close(fd))
+
+    # Some endpoint modes expose interface 0 as output-only; the kernel then
+    # binds no driver and there is no hidraw node. Talk to the endpoint directly.
+    try:
+        import usb.core
+        import usb.util
+    except ImportError:
+        sys.exit("X-keys not found as hidraw device (and pyusb is not installed)")
+    dev = usb.core.find(idVendor=VID)
+    if dev is None:
+        sys.exit("X-keys not found")
+    usb.util.claim_interface(dev, 0)
+    return ((lambda *d: dev.write(0x04, bytes(d) + bytes(35 - len(d)), timeout=1000)),
+            (lambda: usb.util.release_interface(dev, 0)))
+
+
+def color(level):
+    """(blue, red) for level 1..8."""
+    if level <= 4:
+        return (1, 0)
+    if level <= 6:
+        return (1, 1)
+    return (0, 1)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--model", choices=MODELS, default="xk60")
+    p.add_argument("--source", default="@DEFAULT_MONITOR@", help="PulseAudio/PipeWire source (default: %(default)s)")
+    p.add_argument("--fmin", type=float, default=40, help="lowest frequency in Hz (default: %(default)s)")
+    p.add_argument("--fmax", type=float, default=8000, help="highest frequency in Hz (default: %(default)s)")
+    p.add_argument("--tilt", type=float, default=4.5,
+                   help="treble boost in dB per octave, music has far more energy in the bass (default: %(default)s)")
+    p.add_argument("--range", type=float, default=30, dest="range_db",
+                   help="dB below the running peak at which a bar is empty (default: %(default)s)")
+    p.add_argument("--fall", type=float, default=0.5, help="max. levels a bar drops per frame (default: %(default)s)")
+    args = p.parse_args()
+
+    columns, missing = MODELS[args.model]
+    send, close = open_device()
+
+    def stop(*_):
+        send(182, 0, 0)
+        send(182, 1, 0)
+        close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    send(182, 0, 0)
+    send(182, 1, 0)
+
+    audio = subprocess.Popen(
+        ["parec", "-d", args.source, "--raw", "--format=float32le",
+         f"--rate={RATE}", "--channels=1", "--latency-msec=20"],
+        stdout=subprocess.PIPE)
+
+    edges = np.geomspace(args.fmin, args.fmax, len(columns) + 1)
+    freq = np.fft.rfftfreq(FFT, 1 / RATE)
+    bands = [(freq >= a) & (freq < b) for a, b in zip(edges[:-1], edges[1:])]
+    centers = np.sqrt(edges[:-1] * edges[1:])
+    tilt = 10 ** (args.tilt * np.log2(centers / centers[0]) / 20)
+    window = np.hanning(FFT)
+    buf = np.zeros(FFT, dtype=np.float32)
+    shown = np.zeros(len(columns))
+    peak = 1e-6
+    state = {}  # LED index -> 0/1; only changes are sent (~500 commands/s max.)
+
+    while True:
+        raw = audio.stdout.read(BLOCK * 4)
+        if len(raw) < BLOCK * 4:
+            break
+        buf = np.concatenate([buf[BLOCK:], np.frombuffer(raw, dtype=np.float32)])
+        spectrum = np.abs(np.fft.rfft(buf * window))
+        energy = np.array([spectrum[m].mean() if m.any() else 0 for m in bands]) * tilt
+
+        peak = max(energy.max(), peak * 0.997, 1e-6)  # automatic gain
+        db = 20 * np.log10(np.maximum(energy, 1e-9) / peak)
+        height = np.clip((db + args.range_db) / args.range_db * 8, 0, 8)
+        shown = np.maximum(height, shown - args.fall)
+
+        want = {}
+        for col, h in zip(columns, shown):
+            lit = int(round(h))
+            for level in range(1, 9):
+                row = 9 - level
+                idx = (col - 1) * 8 + (row - 1)
+                if idx + 1 in missing:
+                    continue
+                want[idx], want[idx + 80] = color(level) if level <= lit else (0, 0)
+
+        for idx, value in want.items():
+            if state.get(idx) != value:
+                send(181, idx, value)
+                state[idx] = value
+
+    stop()
+
+
+if __name__ == "__main__":
+    main()

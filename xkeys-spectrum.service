@@ -1,0 +1,5 @@
+[Unit]
+Description=Spectrum analyzer on the X-keys key backlights
+
+[Service]
+ExecStart=%h/.local/bin/xkeys-spectrum
