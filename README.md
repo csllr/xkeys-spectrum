@@ -11,6 +11,10 @@ blue at the bottom, purple in the middle and red at the top. It shows whatever i
 - only changed LEDs are sent, the X-keys takes about 500 LED commands per second
 - no vendor software needed
 
+> **Use at your own risk.** The X-keys was obviously never meant to be a light show. This is an unofficial hobby
+> project, not affiliated with or supported by P.I. Engineering. It only sends LED commands and writes nothing to the
+> device's memory, but it does so hundreds of times per second, far more than normal use.
+
 ## Requirements
 
 - Linux with PulseAudio or PipeWire (`parec`, in Fedora `pulseaudio-utils`, in Debian/Ubuntu `pulseaudio-utils`)
