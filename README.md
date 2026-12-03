@@ -12,8 +12,8 @@ blue at the bottom, purple in the middle and red at the top. It shows whatever i
 - no vendor software needed
 
 > **Use at your own risk.** The X-keys was obviously never meant to be a light show. This is an unofficial hobby
-> project, not affiliated with or supported by P.I. Engineering. It only sends LED commands and writes nothing to the
-> device's memory, but it does so hundreds of times per second, far more than normal use.
+> project, not affiliated with or supported by P.I. Engineering. It only switches the LEDs on and off and writes
+> nothing to the device's memory. Worst case, the X-keys stops responding until you replug it.
 
 ## Requirements
 
